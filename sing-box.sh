@@ -4,7 +4,6 @@ set -e
 FORCE_AUTO="${FORCE_AUTO:-0}"
 INSTALL_DIR="/etc/sing-box"
 SNI="updates.cdn-apple.com"
-RELEASE_MANIFEST=".release-files"
 
 require_root() {
   if [ "$(id -u)" != "0" ]; then
@@ -28,6 +27,8 @@ safe_curl() {
 }
 
 detect_architecture() {
+  local UNAME_ARCH=""
+
   UNAME_ARCH=$(uname -m)
   case "$UNAME_ARCH" in
     x86_64) echo "amd64" ;;
@@ -115,6 +116,8 @@ generate_vless_config() {
 }
 
 get_latest_version() {
+  local VERSION_TAG=""
+
   echo "🔍 正在检查最新版本..." >&2
   VERSION_TAG=$(
     safe_curl -H "Accept: application/vnd.github+json" -H "User-Agent: curl/8" \
@@ -133,6 +136,9 @@ get_latest_version() {
 # ✅ 修复：强制 v4/v6 探测 + 结果校验；未检测到时显示“无”
 # 检测公网 IP（stdout 只输出最终 IP/域名；日志到 stderr）
 detect_public_ip() {
+  local RAW4=""
+  local RAW6=""
+
   echo "🔍 正在检测公网IP地址..." >&2
 
   # 分别强制使用 IPv4 / IPv6；失败不会中断脚本（set -e 安全处理）
@@ -205,7 +211,7 @@ detect_public_ip() {
 }
 
 format_ip_for_url() {
-  ip="$1"
+  local ip="$1"
   case "$ip" in
     *:*) echo "[$ip]" ;;
     *) echo "$ip" ;;
@@ -262,44 +268,6 @@ get_release_asset_digest() {
     "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v${version}" \
     | jq -r --arg filename "$filename" '.assets[]? | select(.name == $filename) | .digest // empty' \
     | head -n1
-}
-
-write_release_manifest() {
-  local manifest_path="$1"
-
-  printf '%s\n' "sing-box" > "$manifest_path"
-}
-
-get_release_file_list() {
-  local target_dir="$1"
-  local manifest_path="$target_dir/$RELEASE_MANIFEST"
-  local entry=""
-  local file_name=""
-
-  if [ -f "$manifest_path" ]; then
-    sort -u "$manifest_path"
-    return 0
-  fi
-
-  for entry in "$target_dir"/*; do
-    [ -e "$entry" ] || continue
-    if [ -f "$entry" ] || [ -L "$entry" ]; then
-      file_name=$(basename "$entry")
-      case "$file_name" in
-        config.json|public.key|"$RELEASE_MANIFEST"|sing-box.new|sing-box.old)
-          continue
-          ;;
-      esac
-      printf '%s\n' "$file_name"
-    fi
-  done | sort
-}
-
-manifest_has_file() {
-  local manifest_path="$1"
-  local file_name="$2"
-
-  [ -f "$manifest_path" ] && grep -Fxq "$file_name" "$manifest_path"
 }
 
 ensure_jq() {
@@ -431,7 +399,6 @@ download_singbox() {
 
     cp -af "$EXTRACTED_DIR/sing-box" ./sing-box
     chmod +x sing-box
-    write_release_manifest "$dest_dir/$RELEASE_MANIFEST"
     rm -rf "$EXTRACTED_DIR" "$FILENAME"
   ) || return 1
   
@@ -509,28 +476,12 @@ validate_singbox_binary() {
   return 0
 }
 
-rollback_release_files() {
+rollback_singbox_binary() {
   local backup_dir="$1"
-  shift
 
-  local file_name=""
-  for file_name in "$@"; do
-    rm -rf "$INSTALL_DIR/$file_name" 2>/dev/null || true
-    if [ -e "$backup_dir/$file_name" ] || [ -L "$backup_dir/$file_name" ]; then
-      if ! cp -af "$backup_dir/$file_name" "$INSTALL_DIR/$file_name"; then
-        echo "❌ 回滚失败：无法恢复文件 $file_name" >&2
-        return 1
-      fi
-    fi
-  done
-
-  if [ -e "$backup_dir/$RELEASE_MANIFEST" ] || [ -L "$backup_dir/$RELEASE_MANIFEST" ]; then
-    cp -af "$backup_dir/$RELEASE_MANIFEST" "$INSTALL_DIR/$RELEASE_MANIFEST" || {
-      echo "❌ 回滚失败：无法恢复文件 $RELEASE_MANIFEST" >&2
-      return 1
-    }
-  else
-    rm -f "$INSTALL_DIR/$RELEASE_MANIFEST" 2>/dev/null || true
+  if ! cp -af "$backup_dir/sing-box" "$INSTALL_DIR/sing-box"; then
+    echo "❌ 回滚失败：无法恢复 sing-box 主程序" >&2
+    return 1
   fi
 
   chown -R nobody:nogroup "$INSTALL_DIR" 2>/dev/null || \
@@ -744,7 +695,7 @@ install_default() {
     fi
   done
   
-  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet sing-box; then
+  if [ -f /etc/systemd/system/sing-box.service ] || { command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet sing-box; }; then
     if [ "$FORCE_AUTO" != "1" ]; then
       if [ -t 0 ]; then
         read -r -p "⚠️ sing-box 服务已在运行，是否继续安装？[y/N] " choice
@@ -832,6 +783,7 @@ run_config() {
 }
 
 run_update() {
+  {
   echo "⬆️  正在执行 sing-box 一键更新..."
   require_root
 
@@ -853,9 +805,11 @@ run_update() {
     exit 1
   fi
   
-  local CURRENT_VERSION=$(get_current_version)
+  local CURRENT_VERSION=""
+  CURRENT_VERSION=$(get_current_version)
   
-  local LATEST_VERSION=$(get_latest_version) || exit 1
+  local LATEST_VERSION=""
+  LATEST_VERSION=$(get_latest_version) || exit 1
   echo "📋 最新版本: $LATEST_VERSION"
   
   if [ "$CURRENT_VERSION" = "$LATEST_VERSION" ]; then
@@ -865,16 +819,15 @@ run_update() {
   
   echo "🔄 发现新版本，准备更新..."
   
-  local ARCH=$(detect_architecture) || exit 1
-  local STAGE_DIR=$(mktemp -d /tmp/sing-box-update.XXXXXX)
+  local ARCH=""
+  ARCH=$(detect_architecture) || exit 1
+  local STAGE_DIR=""
+  STAGE_DIR=$(mktemp -d /tmp/sing-box-update.XXXXXX)
   local STAGED_BIN="$STAGE_DIR/sing-box"
-  local BACKUP_DIR=$(mktemp -d /tmp/sing-box-backup.XXXXXX)
-  local CURRENT_FILES_TMP=$(mktemp /tmp/sing-box-current-files.XXXXXX)
-  local NEW_FILES_TMP=$(mktemp /tmp/sing-box-new-files.XXXXXX)
-  local ALL_FILES_TMP=$(mktemp /tmp/sing-box-all-files.XXXXXX)
-  local -a RELEASE_FILES=()
+  local BACKUP_DIR=""
+  BACKUP_DIR=$(mktemp -d /tmp/sing-box-backup.XXXXXX)
   
-  trap 'rm -rf "$STAGE_DIR" "$BACKUP_DIR" "$CURRENT_FILES_TMP" "$NEW_FILES_TMP" "$ALL_FILES_TMP"' EXIT INT TERM
+  trap 'rm -rf "$STAGE_DIR" "$BACKUP_DIR"' EXIT INT TERM
   
   echo "⬇️  下载并预校验新版本..."
   if ! download_singbox "$LATEST_VERSION" "$ARCH" "$STAGE_DIR"; then
@@ -886,62 +839,33 @@ run_update() {
     echo "❌ 新程序预校验失败，更新中止（当前服务保持运行）"
     exit 1
   fi
-  
-  get_release_file_list "$INSTALL_DIR" > "$CURRENT_FILES_TMP"
-  get_release_file_list "$STAGE_DIR" > "$NEW_FILES_TMP"
-  cat "$CURRENT_FILES_TMP" "$NEW_FILES_TMP" | sed '/^$/d' | sort -u > "$ALL_FILES_TMP"
 
-  while IFS= read -r file_name; do
-    [ -n "$file_name" ] && RELEASE_FILES+=("$file_name")
-  done < "$ALL_FILES_TMP"
-
-  if [ "${#RELEASE_FILES[@]}" -eq 0 ]; then
-    echo "❌ 未找到可部署的发行包文件，更新中止"
-    exit 1
-  fi
-  
   echo "⏹️  停止 sing-box 服务..."
   if ! stop_service; then
     echo "❌ 停止服务失败，更新中止"
     exit 1
   fi
-
-  if [ -f "$INSTALL_DIR/$RELEASE_MANIFEST" ] || [ -L "$INSTALL_DIR/$RELEASE_MANIFEST" ]; then
-    cp -af "$INSTALL_DIR/$RELEASE_MANIFEST" "$BACKUP_DIR/$RELEASE_MANIFEST"
-  fi
   
-  echo "🔁 正在替换发行包文件..."
-  for file_name in "${RELEASE_FILES[@]}"; do
-    if [ -e "$INSTALL_DIR/$file_name" ] || [ -L "$INSTALL_DIR/$file_name" ]; then
-      if ! cp -af "$INSTALL_DIR/$file_name" "$BACKUP_DIR/$file_name"; then
-        echo "❌ 无法备份旧文件 $file_name，更新中止"
-        start_service || true
-        exit 1
-      fi
-    fi
-    if manifest_has_file "$NEW_FILES_TMP" "$file_name" && ! cp -af "$STAGE_DIR/$file_name" "$INSTALL_DIR/$file_name"; then
-      echo "❌ 替换文件 $file_name 失败，正在回滚..."
-      rollback_release_files "$BACKUP_DIR" "${RELEASE_FILES[@]}" || true
-      start_service || true
-      exit 1
-    fi
-  done
-
-  for file_name in "${RELEASE_FILES[@]}"; do
-    if ! manifest_has_file "$NEW_FILES_TMP" "$file_name"; then
-      rm -rf "$INSTALL_DIR/$file_name" 2>/dev/null || true
-    fi
-  done
-
-  cp -af "$STAGE_DIR/$RELEASE_MANIFEST" "$INSTALL_DIR/$RELEASE_MANIFEST"
+  echo "🔁 正在替换 sing-box 主程序..."
+  if ! cp -af "$INSTALL_DIR/sing-box" "$BACKUP_DIR/sing-box"; then
+    echo "❌ 无法备份旧程序，更新中止"
+    start_service || true
+    exit 1
+  fi
+  if ! cp -af "$STAGED_BIN" "$INSTALL_DIR/sing-box"; then
+    echo "❌ 替换 sing-box 主程序失败，正在回滚..."
+    rollback_singbox_binary "$BACKUP_DIR" || true
+    start_service || true
+    exit 1
+  fi
   
   # 恢复文件权限
   chown -R nobody:nogroup "$INSTALL_DIR" 2>/dev/null || \
   chown -R nobody:nobody "$INSTALL_DIR" 2>/dev/null || true
   
   if ! validate_singbox_binary "$INSTALL_DIR/sing-box" "$LATEST_VERSION"; then
-    echo "❌ 切换后校验失败，正在回滚旧文件..."
-    if rollback_release_files "$BACKUP_DIR" "${RELEASE_FILES[@]}"; then
+    echo "❌ 切换后校验失败，正在回滚旧程序..."
+    if rollback_singbox_binary "$BACKUP_DIR"; then
       if start_service && is_service_active; then
         echo "✅ 已回滚到旧版本并恢复服务"
       else
@@ -955,8 +879,8 @@ run_update() {
   
   echo "🚀 启动 sing-box 服务..."
   if ! start_service; then
-    echo "❌ 服务启动失败，正在回滚旧文件..."
-    if rollback_release_files "$BACKUP_DIR" "${RELEASE_FILES[@]}"; then
+    echo "❌ 服务启动失败，正在回滚旧程序..."
+    if rollback_singbox_binary "$BACKUP_DIR"; then
       start_service || true
     fi
     exit 1
@@ -964,8 +888,8 @@ run_update() {
   
   sleep 2
   if ! is_service_active; then
-    echo "❌ 服务启动失败，正在回滚旧文件..."
-    if rollback_release_files "$BACKUP_DIR" "${RELEASE_FILES[@]}"; then
+    echo "❌ 服务启动失败，正在回滚旧程序..."
+    if rollback_singbox_binary "$BACKUP_DIR"; then
       if start_service && is_service_active; then
         echo "✅ 已回滚到旧版本并恢复服务"
       else
@@ -983,7 +907,7 @@ run_update() {
   
   echo "✅ 服务启动成功"
   trap - EXIT INT TERM
-  rm -rf "$STAGE_DIR" "$BACKUP_DIR" "$CURRENT_FILES_TMP" "$NEW_FILES_TMP" "$ALL_FILES_TMP"
+  rm -rf "$STAGE_DIR" "$BACKUP_DIR"
   
   echo ""
   echo "🎉 sing-box 更新完成！"
@@ -1001,10 +925,11 @@ run_update() {
       echo "  重启服务: rc-service sing-box restart"
       ;;
   esac
+  } 2>&1
 }
 
 run_update_config() {
-  echo "🛠️  正在更新配置（保留 UUID / 端口 / PublicKey）..."
+  echo "🛠️  正在更新配置（保留 UUID / 端口 / 私钥）..."
   require_root
   
   local CONFIG_FILE="$INSTALL_DIR/config.json"
@@ -1033,7 +958,7 @@ run_update_config() {
   if restart_service; then
     echo "✅ 配置已更新并成功重启"
   else
-    st=$?
+    local st=$?
     if [ "$st" -eq 2 ]; then
       echo "⚠️  未检测到服务管理器，需手动重启 sing-box"
     else
@@ -1090,8 +1015,10 @@ run_show_config() {
   
   # 智能检测IP
   echo "🌐 正在生成 VLESS 链接..." >&2
-  local DOMAIN_OR_IP=$(detect_public_ip)
-  local VLESS_URL=$(generate_vless_url "$UUID" "$DOMAIN_OR_IP" "$PORT" "$PUBLIC_KEY")
+  local DOMAIN_OR_IP=""
+  local VLESS_URL=""
+  DOMAIN_OR_IP=$(detect_public_ip)
+  VLESS_URL=$(generate_vless_url "$UUID" "$DOMAIN_OR_IP" "$PORT" "$PUBLIC_KEY")
   
   echo "" >&2
   echo "📋 VLESS 链接：" >&2
@@ -1146,6 +1073,7 @@ run_uninstall() {
   if [ "$FORCE_AUTO" != "1" ]; then
     if [ -t 0 ]; then
       printf "确认卸载？[y/N] "
+      local confirm=""
       read -r confirm
       
       if [ "$confirm" != "y" ] && [ "$confirm" != "Y" ]; then
@@ -1160,6 +1088,7 @@ run_uninstall() {
   
   require_root
   
+  local stype=""
   stype="$(get_service_type)"
   
   if [ -n "$stype" ]; then
