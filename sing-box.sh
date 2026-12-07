@@ -190,7 +190,8 @@ random_port() {
 }
 
 validate_port() {
-  local input_port="$1"
+  local input_port=""
+  input_port=$(printf '%s' "$1" | tr -d '[:space:]')
   if [ -z "$input_port" ]; then
     random_port
     return 0
@@ -865,7 +866,7 @@ run_install() {
   echo "🔧 服务管理: $service_hint" >&2
   echo "$log_hint" >&2
   echo "==========================================" >&2
-}
+} 2>&1
 
 run_update() {
   require_root
@@ -946,7 +947,7 @@ run_update() {
 
   echo ""
   echo "🎉 sing-box 更新完成：$current_version → $latest_version"
-}
+} 2>&1
 
 run_update_config() {
   require_root
@@ -990,7 +991,7 @@ run_update_config() {
       exit 1
     fi
   fi
-}
+} 2>&1
 
 run_show_config() {
   require_root
@@ -1042,7 +1043,7 @@ run_show_config() {
   echo "" >&2
   echo "💾 配置文件: $config_file" >&2
   echo "==========================================" >&2
-}
+} 2>&1
 
 run_show_status() {
   if ! get_singbox_binary >/dev/null 2>&1; then
